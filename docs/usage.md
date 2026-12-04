@@ -103,7 +103,7 @@ relay 每 2 秒用同一份 cookie 向上游查询一次状态，确认后跟进
 | 上游要求验证码，无法自动登录，请联系管理员 | 502 | CAS 要求验证码或其他额外校验 |
 | 上游认证服务不可用（原因） | 502 | CAS 或门户不可达、响应异常、缺少必要字段 |
 | 该学号没有匹配的邮箱域名配置 | 500 | `server.email_domains` 没有匹配到前缀 |
-| 请先完成验证 | 400 | 验证码未通过或已过期 |
+| 请先完成验证 | 400 | 验证未通过或凭据缺失，响应里 `challenge_required` 指明下一步要做的是 `pow` 还是 `geetest` |
 | 验证服务不可用，请稍后再试 | 502 | 极验校验接口不可用 |
 
 上游不可用时的括号内是触发失败的具体原因，例如 `cas: 登录页中未找到 lt`、`portal: 门户首页未跳转到统一认证`，便于区分网络异常与上游页面改版。
@@ -114,13 +114,15 @@ CAS 登录页缺少 `lt` 时，relay 会把上游的原始响应（状态行、�
 
 ### 验证码
 
-验证码按来访 IP 生效，不按账号。`server.trusted_proxies` 配置错误时，所有用户可能共享同一个 IP 标记。
+验证码分两级。默认基线是 PoW：浏览器静默求解 SHA-256 挑战，页面上没有任何可见控件，用来限制机器批量尝试；`escalate.window` 窗口内失败达到 `escalate.ip_fails` 次（或同一账号达到 `escalate.account_fails` 次）后升级到极验，升级标记保留 `fail_window`，登录成功一次即全部清除。IP 与账号分别标记；`server.trusted_proxies` 配置错误时，所有用户可能共享同一个 IP 标记。
 
 | 配置 | 行为 |
 | --- | --- |
-| `captcha.enabled: false` | 不显示验证码 |
-| `captcha.enabled: true`，`always: false` | 该 IP 曾登录失败时显示；成功一次后解除 |
-| `captcha.enabled: true`，`always: true` | 每次登录都显示 |
+| `captcha.enabled: false` | 不启用任何验证码 |
+| `enabled: true`，`always: false` | 基线为 PoW（`pow.enabled` 为 `true` 时），达到失败阈值后升级到极验 |
+| `enabled: true`，`always: true` | 账号与扫码登录每次都过极验且不计失败；通行密钥豁免该基线，失败仍按阈值升级 |
+
+PoW 无可见 UI。登录失败且页面上没有弹验证码时，多半是 PoW 求解失败：检查浏览器控制台是否有 CSP 拦截 `worker-src` 或 `blob:`，以及 `/cap_wasm_bg.wasm` 是否可访问（wasm 加载失败会自动退回纯 JS，一般仍可通过）。极验组件从 `static.geetest.com` 加载，网络访问不到时会停在加载中。
 
 ## 用户中心
 
@@ -331,8 +333,8 @@ GZHU_USERNAME=<学号> GZHU_PASSWORD=<密码> ./bin/casprobe
 | POST | `/api/login` | 登录 |
 | POST | `/api/login/qrcode` | 生成扫码登录二维码，返回 `id`、`url` 与有效期 |
 | GET | `/api/login/qrcode/<id>` | 查询扫码状态，`pending` 表示等待中，`confirmed` 时下发会话 cookie |
-| POST | `/api/login/passkey/options` | 生成通行密钥登录参数，返回 `publicKey` |
-| POST | `/api/login/passkey` | 校验断言并下发会话 cookie |
+| POST | `/api/login/passkey/options` | 生成通行密钥登录参数，返回 `publicKey` 与本次挑战的 `ceremony` |
+| POST | `/api/login/passkey` | 校验断言并下发会话 cookie，需带 `X-Passkey-Ceremony` 指明本次挑战 |
 | POST | `/api/logout` | 退出登录 |
 
 ### 登录后
@@ -445,7 +447,7 @@ CDN 上对 `/assets/` 放开缓存收益最大；页面与接口都需要回源�
 | 授权返回 `invalid_request` | `redirect_uri` 不在允许列表，或公开客户端未带 PKCE |
 | 授权返回 `access_denied` | 用户不在应用限定的用户组内 |
 | 绑定回调 `bind_error=exchange` | 回调地址与平台登记值不一致，或授权码已过期 |
-| 验证码不显示 | 浏览器无法访问 `static.geetest.com`，或 `captcha.enabled` 为 false；也检查响应头 `Content-Security-Policy` 是否放行了极验域名。服务端要求验证时会立即唤起，组件仍在加载则就绪后自动弹出，失败提示显示在当前登录方式下 |
+| 验证码不显示 | PoW 无可见控件，弹不出极验多半是浏览器无法访问 `static.geetest.com`，或 `captcha.enabled` 为 false；也检查响应头 `Content-Security-Policy` 是否放行极验域名、`worker-src` 是否含 `blob:`。服务端要求验证时会立即唤起，组件仍在加载则就绪后自动弹出，失败提示显示在当前登录方式下 |
 | 用户中心头像不显示 | 检查 `avatar.enabled` 与 `avatar.base_url`；控制台若报 CSP 拦截 `img-src`，说明运行中的进程还是旧配置或旧版本，改完 `base_url` 需重启并确认响应头的 `img-src` 含该镜像域名；镜像源返回错误时页面回落到盾牌图标 |
 | 管理后台 403 | 当前账号不是管理员，用 `relayctl user promote` 提升 |
 | 下游校验令牌失败 | 检查 issuer 是否为最新 `base_url`，JWKS 是否指向本服务，签名密钥是否被更换 |

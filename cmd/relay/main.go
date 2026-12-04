@@ -108,13 +108,33 @@ func run() error {
 	})
 	secure := strings.HasPrefix(cfg.Server.BaseURL, "https://")
 
+	var pow *captcha.Pow
 	var geetest *captcha.Geetest
 	if cfg.Captcha.Enabled {
+		if cfg.Captcha.Pow.Enabled {
+			pow = captcha.NewPow(captcha.PowOptions{
+				Count:      cfg.Captcha.Pow.Count,
+				Difficulty: cfg.Captcha.Pow.Difficulty,
+				Size:       cfg.Captcha.Pow.Size,
+				TTL:        cfg.Captcha.Pow.ChallengeTTL.Std(),
+			})
+		}
 		geetest = captcha.NewGeetest(cfg.Captcha.CaptchaID, cfg.Captcha.CaptchaKey)
 	}
-	captchaPolicy := httpapi.NewCaptchaPolicy(geetest, auth.NewCaptchaGuard(rdb, cfg.Captcha.FailWindow.Std()), cfg.Captcha.Always)
+	captchaPolicy := httpapi.NewCaptchaPolicy(
+		pow,
+		geetest,
+		auth.NewCaptchaGuard(rdb, auth.GuardOptions{
+			CountTTL:         cfg.Captcha.Escalate.Window.Std(),
+			FlagTTL:          cfg.Captcha.FailWindow.Std(),
+			IPThreshold:      cfg.Captcha.Escalate.IPFails,
+			AccountThreshold: cfg.Captcha.Escalate.AccountFails,
+		}),
+		cfg.Captcha.Always,
+	)
 
 	authHandler := httpapi.NewAuth(authService, captchaPolicy, secure)
+	powHandler := httpapi.NewPow(captchaPolicy)
 
 	// 通行密钥依赖 WebAuthn 的域与来源约束，base_url 不是可用域名（例如直接写 IP）时整体关闭，
 	// 不影响账号密码与扫码登录。
@@ -213,6 +233,8 @@ func run() error {
 	router.POST("/api/login/qrcode", authHandler.StartQRLogin)
 	router.GET("/api/login/qrcode/:id", authHandler.PollQRLogin)
 	router.POST("/api/logout", authHandler.Logout)
+	router.POST("/api/pow/challenge", powHandler.Issue)
+	router.POST("/api/pow/redeem", powHandler.Redeem)
 	if passkeyService.Enabled() {
 		router.POST("/api/login/passkey/options", passkeyHandler.LoginOptions)
 		router.POST("/api/login/passkey", passkeyHandler.Login)

@@ -24,6 +24,8 @@ func contentSecurityPolicy(avatars *avatar.Resolver) string {
 	}
 	return "default-src 'self'; " +
 		"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' " + geetestOrigins + "; " +
+		// cap-widget 的求解 worker 由 Blob URL 创建，script-src 覆盖不到
+		"worker-src 'self' blob:; " +
 		"style-src 'self' 'unsafe-inline' " + geetestOrigins + "; " +
 		imgSrc + "; " +
 		"font-src 'self' data: " + geetestOrigins + "; " +

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-webauthn/webauthn/protocol"
 
 	"github.com/thun888/gzhu-sso-relay/internal/audit"
 	"github.com/thun888/gzhu-sso-relay/internal/auth"
@@ -17,13 +18,13 @@ import (
 )
 
 const (
-	// passkeyLoginCookie 把登录挑战绑到发起它的浏览器，换个浏览器拿不到这次挑战。
-	passkeyLoginCookie   = "relay_passkey_login"
-	passkeyLoginPath     = "/api/login/passkey"
-	passkeyRegCookie     = "relay_passkey_reg"
-	passkeyRegPath       = "/api/passkeys"
-	passkeyGenericError  = "通行密钥验证失败，请重试"
-	passkeyRegisterError = "添加通行密钥失败，请重试"
+	// passkeyCeremonyHeader 指明本次断言属于哪一次挑战，值由 options 响应带回。
+	// 不用 cookie 存是因为它全站单值，多个标签页各自预取时会互相覆盖。
+	passkeyCeremonyHeader = "X-Passkey-Ceremony"
+	passkeyRegCookie      = "relay_passkey_reg"
+	passkeyRegPath        = "/api/passkeys"
+	passkeyGenericError   = "通行密钥验证失败，请重试"
+	passkeyRegisterError  = "添加通行密钥失败，请重试"
 )
 
 type Passkey struct {
@@ -56,11 +57,19 @@ func toPasskeyView(item model.Passkey) passkeyView {
 }
 
 type passkeyRequest struct {
+	Pow     string         `json:"pow"`
 	Captcha captcha.Answer `json:"captcha"`
 	Name    string         `json:"name"`
 }
 
+// passkeyLoginView 在标准断言之外带回本次挑战的凭据，供 finish 精确取回会话。
+type passkeyLoginView struct {
+	protocol.CredentialAssertion
+	Ceremony string `json:"ceremony"`
+}
+
 // LoginOptions 发起一次无需用户名的通行密钥登录，浏览器据此弹出可选的本站密钥。
+// 设备级凭据不受 always 基线约束，但失败次数照常计数。
 func (h *Passkey) LoginOptions(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 
@@ -73,13 +82,9 @@ func (h *Passkey) LoginOptions(c *gin.Context) {
 	ctx := c.Request.Context()
 	ip := c.ClientIP()
 
-	if h.captcha.Flagged(ctx, ip) {
-		if err := h.captcha.Verify(ctx, req.Captcha); err != nil {
-			log.Printf("通行密钥验证码校验未通过 ip=%s: %v", ip, err)
-			status, message := captchaError(err)
-			c.JSON(status, gin.H{"error": message, "captcha_required": true})
-			return
-		}
+	if err := h.captcha.Check(ctx, Attempt{IP: ip, Device: true}, req.Pow, req.Captcha); err != nil {
+		rejectChallenge(c, err)
+		return
 	}
 
 	secret, err := passkey.NewSecret()
@@ -96,27 +101,30 @@ func (h *Passkey) LoginOptions(c *gin.Context) {
 		return
 	}
 
-	h.setCookie(c, passkeyLoginCookie, secret, passkeyLoginPath)
-	c.JSON(http.StatusOK, assertion)
+	c.JSON(http.StatusOK, passkeyLoginView{CredentialAssertion: *assertion, Ceremony: secret})
 }
 
-// Login 校验浏览器返回的断言；失败按 IP 累计，次数多了下一次会要求先过验证码。
+// Login 校验浏览器返回的断言；失败按 IP 累计，达到阈值后下一次会要求极验。
 func (h *Passkey) Login(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 
 	ctx := c.Request.Context()
 	ip := c.ClientIP()
-	secret, _ := c.Cookie(passkeyLoginCookie)
+	attempt := Attempt{IP: ip, Device: true}
+	secret := c.GetHeader(passkeyCeremonyHeader)
 
 	userID, err := h.service.FinishLogin(ctx, secret, c.Request)
 	if err != nil {
 		log.Printf("通行密钥登录失败 ip=%s: %v", ip, err)
-		h.setCookie(c, passkeyLoginCookie, "", passkeyLoginPath)
 		// 挑战过期不是凭据被拒，不记入失败次数。
 		if !errors.Is(err, passkey.ErrCeremony) {
-			h.captcha.Flag(ctx, ip)
+			h.captcha.RecordFailure(ctx, attempt)
 		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": passkeyGenericError, "captcha_required": h.captcha.Flagged(ctx, ip)})
+		resp := gin.H{"error": passkeyGenericError}
+		if level := h.captcha.Level(ctx, attempt); level != ChallengeNone {
+			resp["challenge_required"] = level.String()
+		}
+		c.JSON(http.StatusUnauthorized, resp)
 		return
 	}
 
@@ -125,13 +133,11 @@ func (h *Passkey) Login(c *gin.Context) {
 	if err != nil {
 		status, message := authError(err)
 		log.Printf("通行密钥登录被拒 id=%s ip=%s: %v", userID, ip, err)
-		h.setCookie(c, passkeyLoginCookie, "", passkeyLoginPath)
 		c.JSON(status, gin.H{"error": message})
 		return
 	}
 
-	h.setCookie(c, passkeyLoginCookie, "", passkeyLoginPath)
-	h.captcha.Clear(ctx, ip)
+	h.captcha.Clear(ctx, attempt)
 	setSessionCookie(c, result.Token, int(h.auth.SessionTTL()/time.Second), h.secure)
 	c.JSON(http.StatusOK, toUserView(result.User))
 }

@@ -13,6 +13,7 @@ export type CaptchaConfig = {
   enabled: boolean
   captchaId: string
   required: boolean
+  pow: boolean
 }
 
 export type PublicConfig = {
@@ -28,7 +29,7 @@ export const emptyPanel: LoginPanel = { enabled: true, title: "", body: "" }
 
 export const emptyFooter: LoginFooter = { enabled: false, text: "" }
 
-export const emptyCaptcha: CaptchaConfig = { enabled: false, captchaId: "", required: false }
+export const emptyCaptcha: CaptchaConfig = { enabled: false, captchaId: "", required: false, pow: false }
 
 type ConfigPayload = {
   site_title?: string
@@ -36,7 +37,7 @@ type ConfigPayload = {
   login_footer?: LoginFooter
   qr_login?: boolean
   passkey?: boolean
-  captcha?: { enabled?: boolean; captcha_id?: string; required?: boolean }
+  captcha?: { enabled?: boolean; captcha_id?: string; required?: boolean; pow?: boolean }
 }
 
 declare global {
@@ -56,6 +57,7 @@ function toConfig(data: ConfigPayload): PublicConfig {
       enabled: data.captcha?.enabled ?? false,
       captchaId: data.captcha?.captcha_id ?? "",
       required: data.captcha?.required ?? false,
+      pow: data.captcha?.pow ?? false,
     },
   }
 }

@@ -191,7 +191,8 @@ Redis 不持久化业务数据，但承载全部短期状态。启动时不会�
 | `relay:consent:` | 10 分钟 | 待确认的授权请求 |
 | `relay:bindstate:` | 10 分钟 | 账号绑定流程的 state |
 | `relay:authfail:` | 15 分钟 | 上游认证尝试计数，上限 5 次 |
-| `relay:captcha:` | `captcha.fail_window` | 需要验证码的 IP 标记 |
+| `relay:captcha:` | `captcha.fail_window` | 需过极验的标记，IP 用 `relay:captcha:<ip>`，账号用 `relay:captcha:acct:<username>` |
+| `relay:capfail:` | `captcha.escalate.window` | 登录失败计数，键名与上行 `relay:captcha:` 一一对应 |
 | `relay:qrlogin:` | 3 分钟 | 进行中的扫码登录，确认后缩短为 1 分钟 |
 | `relay:confirm:` | 30 分钟 | 邮件确认令牌，`kind` 为 `email` 或 `account`，确认页读取不消费，确认后删除 |
 
@@ -229,21 +230,25 @@ upstream:
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `enabled` | `false` | 是否启用极验 |
-| `always` | `false` | 是否每次登录都要求验证 |
+| `enabled` | `false` | 是否启用验证码 |
+| `always` | `false` | `true` 时基线是极验：账号与扫码登录每次都过极验且不计失败；通行密钥豁免该基线，失败仍按阈值升级 |
 | `captcha_id` | `""` | 极验验证 ID，启用时必填 |
 | `captcha_key` | `""` | 极验私钥，只在服务端使用 |
-| `fail_window` | `24h` | 失败标记保留时长，必须为正数 |
+| `fail_window` | `24h` | 升级标记保留时长，到期前登录成功提前清除，必须为正数 |
+| `pow.enabled` | `true` | 基线是否用 PoW，`always` 为 `true` 时不生效 |
+| `pow.count` | `10` | 每次签发的题目数，1 到 50 |
+| `pow.difficulty` | `4` | 目标前缀位数，1 到 8，越大平均尝试次数越多 |
+| `pow.size` | `32` | 每题随机盐的长度，至少 8 |
+| `pow.challenge_ttl` | `5m` | 未求解挑战的有效期 |
+| `escalate.ip_fails` | `3` | 窗口内同一 IP 失败达到该次数后升级到极验 |
+| `escalate.account_fails` | `5` | 窗口内同一账号失败达到该次数后升级到极验 |
+| `escalate.window` | `15m` | 失败统计窗口 |
 
-三种组合：
+默认是两级：PoW 作基线，浏览器静默求解、无交互，限制机器批量尝试；窗口内 IP 或账号失败达到阈值后升级到极验。登录成功清除失败计数与升级标记。`always: true` 跳过这套两级逻辑，适合完全对公网开放的部署。
 
-| enabled | always | 行为 |
-| --- | --- | --- |
-| `false` | 任意 | 不加载验证码，不记录失败 |
-| `true` | `false` | 某个 IP 登录失败后，在 `fail_window` 内要求验证码；该 IP 任意一次登录成功即解除 |
-| `true` | `true` | 每次登录都要求验证码，不再记录失败次数 |
+PoW 挑战状态保存在服务端进程内存里，一个实例签发的挑战另一个实例无法兑换，多实例部署请关闭 `pow.enabled`，只保留极验。
 
-`always: true` 适合完全对公网开放的部署。前端从 `https://static.geetest.com/v4/gt4.js` 加载组件，挑战接口在 `*.geetest.com`、`*.geevisit.com`、`*.gsensebot.com` 之间依次重试，浏览器需要能访问这三个域名。反代或防火墙只放行单个域名时，验证码会停在加载中。
+PoW 由前端的 `@cap.js/widget` 组件完成，组件访问 `/api/pow/challenge` 与 `/api/pow/redeem` 两个接口，求解模块用同源静态文件 `cap_wasm_bg.wasm`，加载失败时退回纯 JS，浏览器对这两个接口无额外访问要求。极验组件从 `https://static.geetest.com/v4/gt4.js` 加载，挑战接口在 `*.geetest.com`、`*.geevisit.com`、`*.gsensebot.com` 之间依次重试，浏览器需要能访问这三个域名。反代或防火墙只放行单个域名时，验证码会停在加载中。
 
 ## bindings
 
@@ -383,7 +388,7 @@ bindings:
 | `email_domains` | 只影响之后首次登录的新用户，已有用户邮箱不变 |
 | `trusted_proxies` | 立即影响 IP 识别，进而影响限流与验证码 |
 | `bindings.providers` | 增加或修改后需重启；删除后已存在的绑定记录仍保留在数据库中 |
-| `captcha` | 修改后需重启；`always` 打开后不再累计失败次数 |
+| `captcha` | 修改后需重启；`always` 打开后密码与扫码不再累计失败次数 |
 
 ## 反向代理
 

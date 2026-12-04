@@ -6,6 +6,7 @@ import { PageShell } from "@/components/page-shell"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { safeNext, type CaptchaConfig, type LoginFooter, type LoginPanel } from "@/lib/config"
+import { takePowToken } from "@/lib/cap"
 import { createCaptcha, type CaptchaAnswer, type CaptchaInstance } from "@/lib/geetest"
 import {
   getPasskey,
@@ -23,9 +24,18 @@ type Props = {
   passkey: boolean
 }
 
-type loginResponse = {
+type ChallengeKind = "pow" | "geetest"
+
+// 服务端在错误响应里说明下一次尝试需要的验证类型。
+type challengeHints = {
   error?: string
-  captcha_required?: boolean
+  challenge_required?: ChallengeKind
+}
+
+type attempt<T = unknown> = {
+  ok: boolean
+  status: number
+  data: (T & challengeHints) | null
 }
 
 type qrChallenge = {
@@ -43,12 +53,44 @@ type qrStatus = "loading" | "waiting" | "expired" | "failed"
 
 type passkeyOptions = {
   publicKey?: Parameters<typeof getPasskey>[0]
-  error?: string
-  captcha_required?: boolean
+  ceremony?: string
 }
+
+type passkeyData = passkeyOptions & challengeHints
 
 // 预取的挑战只在两分钟内直接复用，留足余量给服务端五分钟的过期时间。
 const passkeyPrefetchTTL = 120_000
+
+async function postJSON<T = unknown>(
+  url: string,
+  body: unknown,
+  headers?: Record<string, string>,
+): Promise<attempt<T>> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  })
+  const data = (await res.json().catch(() => null)) as attempt<T>["data"]
+  return { ok: res.ok, status: res.status, data }
+}
+
+// 没有极验答案时先取一次 PoW token。服务端回 400 且仍要 pow，
+// 说明 token 无效或已被其他流程消费，换新 token 重发一次。
+// 凭据错误是 401 等，不能重发，否则失败计数翻倍。
+async function postGated<T = unknown>(
+  url: string,
+  body: Record<string, unknown>,
+  answer: CaptchaAnswer | undefined,
+  needPow: boolean,
+): Promise<attempt<T>> {
+  const pow = !answer && needPow ? ((await takePowToken()) ?? undefined) : undefined
+  const first = await postJSON<T>(url, { ...body, captcha: answer, pow })
+  if (answer || first.status !== 400 || first.data?.challenge_required !== "pow") return first
+
+  const retry = await takePowToken()
+  return retry ? postJSON<T>(url, { ...body, captcha: answer, pow: retry }) : first
+}
 
 function nextTarget() {
   return safeNext(new URLSearchParams(window.location.search).get("next") ?? "")
@@ -102,7 +144,7 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
   const submitRef = useRef<(answer?: CaptchaAnswer) => void>(() => {})
   const qrStartRef = useRef<(answer?: CaptchaAnswer) => void>(() => {})
   const passkeyRef = useRef<(answer?: CaptchaAnswer) => void>(() => {})
-  const prefetched = useRef<{ options: passkeyOptions; at: number } | null>(null)
+  const prefetched = useRef<{ data: passkeyData; at: number } | null>(null)
   const prefetching = useRef<Promise<void> | null>(null)
   const captchaTargetRef = useRef<captchaTarget>("password")
   const qrCaptchaOpenRef = useRef(false)
@@ -115,6 +157,8 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
     ...(showPasskey ? [{ value: "passkey", label: "通行密钥" } as const] : []),
   ]
   const needCaptcha = captcha.enabled && (captcha.required || gated || qrGated || passkeyGated)
+  // PoW 基线无需用户交互；级别升到极验后由极验接管。
+  const needPow = captcha.enabled && captcha.pow && !needCaptcha
   const showPanel = panel.enabled && Boolean(panel.title || panel.body)
   const showFooter = footer.enabled && Boolean(footer.text.trim())
   const usernameInvalid = usernameError(username)
@@ -275,20 +319,18 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
 
     const start = async (answer?: CaptchaAnswer) => {
       try {
-        const res = await fetch("/api/login/qrcode", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ captcha: answer }),
-        })
-        const data = (await res.json().catch(() => null)) as
-          | (qrChallenge & { error?: string; captcha_required?: boolean })
-          | null
+        const { ok, data } = await postGated<qrChallenge>(
+          "/api/login/qrcode",
+          {},
+          answer,
+          needPow,
+        )
         if (!alive) return
-        if (data?.captcha_required) {
+        if (data?.challenge_required === "geetest") {
           openCaptcha("qr")
           return
         }
-        if (!res.ok || !data?.id) {
+        if (!ok || !data?.id) {
           setQrStatus("failed")
           setQrError(data?.error ?? "二维码获取失败，请刷新后重试")
           return
@@ -319,16 +361,16 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
     setError("")
     setPending(true)
     try {
-      const res = await fetch("/api/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: username.trim(), password, captcha: answer }),
-      })
+      const { ok, data } = await postGated(
+        "/api/login",
+        { username: username.trim(), password },
+        answer,
+        needPow,
+      )
 
-      if (!res.ok) {
-        const data = (await res.json().catch(() => null)) as loginResponse | null
+      if (!ok) {
         setError(data?.error ?? "登录失败，请稍后重试")
-        if (data?.captcha_required) openCaptcha("password")
+        if (data?.challenge_required === "geetest") openCaptcha("password")
         if (answer) widget.current?.reset()
         return
       }
@@ -341,26 +383,17 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
     }
   }
 
-  async function requestPasskeyOptions(answer?: CaptchaAnswer) {
-    const res = await fetch("/api/login/passkey/options", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ captcha: answer }),
-    })
-    return { ok: res.ok, options: (await res.json().catch(() => null)) as passkeyOptions | null }
-  }
-
   // 取一次可用的挑战：有新鲜的预取就直接用，否则发新请求。
   // 先等掉还在路上的预取，避免两条响应的 Set-Cookie 交错，让挑战和 cookie 对不上。
-  async function takePasskeyOptions(answer?: CaptchaAnswer) {
+  async function takePasskeyOptions(answer?: CaptchaAnswer): Promise<attempt<passkeyOptions>> {
     if (prefetching.current) await prefetching.current
 
     const cached = prefetched.current
     prefetched.current = null
     if (!answer && cached && Date.now() - cached.at < passkeyPrefetchTTL) {
-      return { ok: true, options: cached.options }
+      return { ok: true, status: 200, data: cached.data }
     }
-    return requestPasskeyOptions(answer)
+    return postGated<passkeyOptions>("/api/login/passkey/options", {}, answer, needPow)
   }
 
   // 挑战先取好，点击时只剩系统弹窗这一段等待。
@@ -370,9 +403,14 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
     const cached = prefetched.current
     if (cached && Date.now() - cached.at < passkeyPrefetchTTL) return
 
-    prefetching.current = requestPasskeyOptions()
-      .then(({ ok, options }) => {
-        if (ok && options?.publicKey) prefetched.current = { options, at: Date.now() }
+    prefetching.current = postGated<passkeyOptions>(
+      "/api/login/passkey/options",
+      {},
+      undefined,
+      needPow,
+    )
+      .then(({ ok, data }) => {
+        if (ok && data?.publicKey) prefetched.current = { data, at: Date.now() }
       })
       .catch(() => {})
       .finally(() => {
@@ -392,9 +430,9 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
     setPasskeyError("")
     setPasskeyBusy(true)
     try {
-      const { ok, options } = await takePasskeyOptions(answer)
+      const { ok, data: options } = await takePasskeyOptions(answer)
 
-      if (options?.captcha_required) {
+      if (options?.challenge_required === "geetest") {
         openCaptcha("passkey")
         return
       }
@@ -405,16 +443,16 @@ export default function Login({ siteTitle, panel, footer, captcha, qrLogin, pass
       }
 
       const credential = await getPasskey(options.publicKey)
-      const finish = await fetch("/api/login/passkey", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(credential),
-      })
-      const result = (await finish.json().catch(() => null)) as loginResponse | null
+      // 挑战与会话靠本次挑战自己的凭据配对，不依赖会被其他标签页覆盖的 cookie。
+      const finish = await postJSON(
+        "/api/login/passkey",
+        credential,
+        options.ceremony ? { "X-Passkey-Ceremony": options.ceremony } : undefined,
+      )
 
       if (!finish.ok) {
-        setPasskeyError(result?.error ?? "通行密钥登录失败，请重试")
-        if (result?.captcha_required) openCaptcha("passkey")
+        setPasskeyError(finish.data?.error ?? "通行密钥登录失败，请重试")
+        if (finish.data?.challenge_required === "geetest") openCaptcha("passkey")
         prefetchPasskey()
         return
       }

@@ -49,6 +49,7 @@ type userView struct {
 type loginRequest struct {
 	Username string         `json:"username" binding:"required"`
 	Password string         `json:"password" binding:"required"`
+	Pow      string         `json:"pow"`
 	Captcha  captcha.Answer `json:"captcha"`
 }
 
@@ -67,31 +68,30 @@ func (h *Auth) Login(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	ip := c.ClientIP()
+	attempt := Attempt{IP: ip, Username: req.Username}
 	meta := audit.Meta{IP: ip, UserAgent: c.Request.UserAgent(), Method: "password"}
-	guard := h.captcha.Required(ctx, ip)
 
-	if guard {
-		if err := h.captcha.Verify(ctx, req.Captcha); err != nil {
-			log.Printf("验证码校验未通过 ip=%s: %v", ip, err)
-			status, message := captchaError(err)
-			c.JSON(status, gin.H{"error": message, "captcha_required": true})
-			return
-		}
+	if err := h.captcha.Check(ctx, attempt, req.Pow, req.Captcha); err != nil {
+		rejectChallenge(c, err)
+		return
 	}
 
 	result, err := h.service.Login(ctx, req.Username, req.Password, meta)
 	if err != nil {
 		log.Printf("登录失败 id=%s ip=%s: %v", req.Username, ip, err)
 		if errors.Is(err, auth.ErrInvalidCredentials) {
-			h.captcha.Flag(ctx, ip)
-			guard = h.captcha.Enabled()
+			h.captcha.RecordFailure(ctx, attempt)
 		}
 		status, message := authError(err)
-		c.JSON(status, gin.H{"error": message, "captcha_required": guard})
+		resp := gin.H{"error": message}
+		if level := h.captcha.Level(ctx, attempt); level != ChallengeNone {
+			resp["challenge_required"] = level.String()
+		}
+		c.JSON(status, resp)
 		return
 	}
 
-	h.captcha.Clear(ctx, ip)
+	h.captcha.Clear(ctx, attempt)
 	setSessionCookie(c, result.Token, int(h.service.SessionTTL()/time.Second), h.secure)
 	c.JSON(http.StatusOK, toUserView(result.User))
 }
@@ -103,11 +103,12 @@ type qrChallengeView struct {
 }
 
 type qrStartRequest struct {
+	Pow     string         `json:"pow"`
 	Captcha captcha.Answer `json:"captcha"`
 }
 
 // StartQRLogin 生成一次上游扫码登录，返回前端渲染二维码所需的地址。
-// 命中验证码策略时必须先通过验证，同时下发绑定浏览器的 HttpOnly cookie。
+// 命中验证策略时必须先通过（按级别为 PoW 或极验），同时下发绑定浏览器的 HttpOnly cookie。
 func (h *Auth) StartQRLogin(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 
@@ -120,13 +121,9 @@ func (h *Auth) StartQRLogin(c *gin.Context) {
 	ctx := c.Request.Context()
 	ip := c.ClientIP()
 
-	if h.captcha.Required(ctx, ip) {
-		if err := h.captcha.Verify(ctx, req.Captcha); err != nil {
-			log.Printf("扫码验证码校验未通过 ip=%s: %v", ip, err)
-			status, message := captchaError(err)
-			c.JSON(status, gin.H{"error": message, "captcha_required": true})
-			return
-		}
+	if err := h.captcha.Check(ctx, Attempt{IP: ip}, req.Pow, req.Captcha); err != nil {
+		rejectChallenge(c, err)
+		return
 	}
 
 	secret, err := randomHex(32)
@@ -190,6 +187,7 @@ func (h *Auth) PollQRLogin(c *gin.Context) {
 		return
 	}
 
+	h.captcha.Clear(c.Request.Context(), Attempt{IP: c.ClientIP()})
 	setSessionCookie(c, result.Token, int(h.service.SessionTTL()/time.Second), h.secure)
 	c.JSON(http.StatusOK, gin.H{"status": "confirmed", "user": toUserView(result.User)})
 }
@@ -336,13 +334,6 @@ func qrError(err error) (int, string) {
 	default:
 		return http.StatusInternalServerError, "扫码登录失败，请稍后重试"
 	}
-}
-
-func captchaError(err error) (int, string) {
-	if errors.Is(err, captcha.ErrUnavailable) {
-		return http.StatusBadGateway, "验证服务不可用，请稍后再试"
-	}
-	return http.StatusBadRequest, "请先完成验证"
 }
 
 func setSessionCookie(c *gin.Context, value string, maxAge int, secure bool) {

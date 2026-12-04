@@ -14,6 +14,11 @@
         document.documentElement.style.colorScheme = dark ? "dark" : "light"
       } catch (e) {}
     </script>
+    <script>
+      // @cap.js/widget 在模块求值时就开始预取 wasm，地址必须赶在 app 入口之前给出，
+      // 否则会落到库内置的 jsdelivr 地址并被 CSP 拦掉。
+      window.CAP_CUSTOM_WASM_URL = "/cap_wasm_bg.wasm"
+    </script>
     <title>统一身份认证</title>
   </head>
   <body>

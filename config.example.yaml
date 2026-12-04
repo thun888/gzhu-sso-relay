@@ -79,17 +79,32 @@ smtp:
   from_name: "统一身份认证"
   from: "noreply@gzhu.edu.cn"
 
-# 极验行为验证。默认只在某个 IP 登录失败后，fail_window 内要求验证码；
-# 期间任意一次登录成功即解除，直到下次失败重新要求验证
+# 两级验证：基线是无交互的 PoW，IP 或账号失败累计后升级到极验
 captcha:
   enabled: false
-  # 始终要求验证：每次登录都要过验证码，且不再记录失败次数。
-  # 开启后 fail_window 不再生效，适合对外网完全开放的部署
+  # true 时基线是极验：账号与扫码登录每次都过极验且不计失败，
+  # 通行密钥豁免该基线，也不再使用 PoW。适合对外网完全开放的部署
   always: false
   # 极验后台的验证 ID 与私钥，私钥只在服务端使用
   captcha_id: ""
   captcha_key: ""
+  # 升级标记的有效期，到期前登录成功则提前清除
   fail_window: 24h
+  # 默认基线：无交互 PoW，浏览器静默求解。
+  # 挑战状态在进程内存中，多实例部署请关闭，仅用极验
+  pow:
+    enabled: true
+    # 每次签发的题目数与目标前缀位数，难度越高平均尝试次数越多
+    count: 10
+    difficulty: 4
+    size: 32
+    # 未求解挑战的有效期
+    challenge_ttl: 5m
+  # 窗口内失败达到阈值后升级到极验，按 IP 与账号分别计数
+  escalate:
+    ip_fails: 3
+    account_fails: 5
+    window: 15m
 
 # 可绑定的第三方账号来源。每个来源走标准 OAuth2 授权码流程，
 # 只要对方支持 authorization code 就能在这里加一条，不需要改代码。

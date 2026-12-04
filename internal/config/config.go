@@ -42,14 +42,32 @@ type SMTP struct {
 	From     string `yaml:"from"`
 }
 
-// Captcha 极验行为验证。fail_window 内有失败记录时该 IP 登录需先过验证码，
-// always 为 true 时每次登录都要验证，且不再记录失败次数。
+// Captcha 两级验证：PoW 为默认门槛，失败累计后升级到极验；
+// always 为 true 时基线直接是极验，密码与扫码不再记录失败。
 type Captcha struct {
 	Enabled    bool     `yaml:"enabled"`
 	Always     bool     `yaml:"always"`
 	CaptchaID  string   `yaml:"captcha_id"`
 	CaptchaKey string   `yaml:"captcha_key"`
 	FailWindow Duration `yaml:"fail_window"`
+	Pow        Pow      `yaml:"pow"`
+	Escalate   Escalate `yaml:"escalate"`
+}
+
+// Pow 是客户端求解 SHA-256 工作量证明，无交互，限制机器批量尝试。
+type Pow struct {
+	Enabled      bool     `yaml:"enabled"`
+	Count        int      `yaml:"count"`
+	Difficulty   int      `yaml:"difficulty"`
+	Size         int      `yaml:"size"`
+	ChallengeTTL Duration `yaml:"challenge_ttl"`
+}
+
+// Escalate 控制失败多少次后升级到极验。
+type Escalate struct {
+	IPFails      int      `yaml:"ip_fails"`
+	AccountFails int      `yaml:"account_fails"`
+	Window       Duration `yaml:"window"`
 }
 
 // Bindings 声明可绑定的第三方账号来源，每个来源走标准 OAuth2 授权码流程。
@@ -170,6 +188,18 @@ func defaults() *Config {
 		Redis: Redis{Addr: "localhost:6379"},
 		Captcha: Captcha{
 			FailWindow: Duration(24 * time.Hour),
+			Pow: Pow{
+				Enabled:      true,
+				Count:        10,
+				Difficulty:   4,
+				Size:         32,
+				ChallengeTTL: Duration(5 * time.Minute),
+			},
+			Escalate: Escalate{
+				IPFails:      3,
+				AccountFails: 5,
+				Window:       Duration(15 * time.Minute),
+			},
 		},
 		Upstream: Upstream{
 			CASBaseURL:    "https://newcas.gzhu.edu.cn",
@@ -241,6 +271,45 @@ func (c *Config) validate() error {
 	}
 	if c.Captcha.FailWindow <= 0 {
 		return errors.New("captcha.fail_window 必须为正数")
+	}
+	return c.Captcha.validate()
+}
+
+// validate 校验两级验证的参数。always 下只用极验，PoW 与失败计数都不生效。
+func (c Captcha) validate() error {
+	if !c.Enabled || c.Always {
+		return nil
+	}
+	if c.Pow.Enabled {
+		if err := c.Pow.validate(); err != nil {
+			return err
+		}
+	}
+	return c.Escalate.validate()
+}
+
+func (p Pow) validate() error {
+	switch {
+	case p.Count < 1 || p.Count > 50:
+		return errors.New("captcha.pow.count 需在 1 到 50 之间")
+	case p.Difficulty < 1 || p.Difficulty > 8:
+		return errors.New("captcha.pow.difficulty 需在 1 到 8 之间")
+	case p.Size < 8:
+		return errors.New("captcha.pow.size 不能小于 8")
+	case p.ChallengeTTL <= 0:
+		return errors.New("captcha.pow.challenge_ttl 必须为正数")
+	}
+	return nil
+}
+
+func (e Escalate) validate() error {
+	switch {
+	case e.IPFails < 1:
+		return errors.New("captcha.escalate.ip_fails 必须为正数")
+	case e.AccountFails < 1:
+		return errors.New("captcha.escalate.account_fails 必须为正数")
+	case e.Window <= 0:
+		return errors.New("captcha.escalate.window 必须为正数")
 	}
 	return nil
 }

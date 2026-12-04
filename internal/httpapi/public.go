@@ -30,6 +30,7 @@ type captchaView struct {
 	Enabled   bool   `json:"enabled"`
 	CaptchaID string `json:"captcha_id"`
 	Required  bool   `json:"required"`
+	Pow       bool   `json:"pow"`
 }
 
 // loginView 是登录页渲染所需的公开配置，不含任何敏感字段。
@@ -58,8 +59,9 @@ func loginConfig(ctx context.Context, server config.Server, captcha *CaptchaPoli
 		},
 		Captcha: captchaView{
 			Enabled:   captcha.Enabled(),
-			CaptchaID: captcha.ID(),
-			Required:  captcha.Required(ctx, ip),
+			CaptchaID: captcha.GeetestID(),
+			Required:  captcha.Level(ctx, Attempt{IP: ip}) == ChallengeGeetest,
+			Pow:       captcha.PowEnabled(),
 		},
 	}
 }
